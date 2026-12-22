@@ -1,0 +1,124 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/archivo/wdth.css';
+
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
+/* Iron Log Pro tokens. Dark is the reference theme; light keeps the same graphite hues. */
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #101310;
+  --surface: #1a1e1a;
+  --raised: #222821;
+  --line: #2c332b;
+  --line-strong: #414b3f;
+  --text: #f1f4ed;
+  --muted: #a0aa9c;
+  --danger: #ff8379;
+  --warning: #f6cf69;
+  --success: #9be27a;
+  --on-accent: #101310;
+  --accent-ink: var(--accent);
+  /* Chart categorical slots (validated: dataviz validator, dark surface #1a1e1a, all checks pass). */
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --series-4: #d28e05;
+}
+[data-theme='light'] {
+  color-scheme: light;
+  --bg: #eef1eb;
+  --surface: #ffffff;
+  --raised: #e4e9e0;
+  --line: #d3dace;
+  --line-strong: #aeb8a8;
+  --text: #141913;
+  --muted: #535e4f;
+  --danger: #b42318;
+  --warning: #8a5a00;
+  --success: #2f6b12;
+  --on-accent: #141913;
+  --accent-ink: var(--accent-ink-light);
+  /* Light: slots 2–4 are below 3:1 on white → charts always ship legend + table view (relief rule). */
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --series-4: #f2a600;
+}
+:root,
+[data-accent='lime'] { --accent: #c4f36b; --accent-ink-light: #466f0c; }
+[data-accent='cyan'] { --accent: #6be3f3; --accent-ink-light: #0b6575; }
+[data-accent='blue'] { --accent: #8ab4ff; --accent-ink-light: #2550c0; }
+[data-accent='orange'] { --accent: #ffae66; --accent-ink-light: #a14a06; }
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-text: var(--text);
+  --color-muted: var(--muted);
+  --color-danger: var(--danger);
+  --color-warning: var(--warning);
+  --color-success: var(--success);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-on-accent: var(--on-accent);
+  --font-sans: 'Archivo Variable', ui-sans-serif, system-ui, sans-serif;
+  --radius-control: 6px;
+  --radius-panel: 10px;
+  --ease-snap: cubic-bezier(0.2, 0.9, 0.1, 1);
+}
+
+@layer base {
+  html {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body { min-height: 100dvh; overflow-x: hidden; }
+  input, select, textarea { font-size: 16px; }
+  :focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 2px; }
+  ::selection { background: var(--accent); color: var(--on-accent); }
+}
+
+@layer utilities {
+  /* Condensed display numerals: the "stamped plate" voice of the brand. */
+  .type-display { font-stretch: 72%; font-weight: 780; letter-spacing: -0.01em; line-height: 0.95; }
+  .type-title { font-stretch: 82%; font-weight: 700; letter-spacing: -0.005em; line-height: 1.1; }
+  .pb-safe { padding-bottom: env(safe-area-inset-bottom); }
+  .pt-safe { padding-top: env(safe-area-inset-top); }
+}
+
+@keyframes ilp-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.motion-rise { animation: ilp-rise 220ms var(--ease-snap) both; }
+/* State feedback (ILP-10-05): short, decorative, never blocking input (no pointer capture, no delay). */
+@keyframes ilp-pop { 0% { transform: scale(0.6); } 60% { transform: scale(1.15); } 100% { transform: scale(1); } }
+.motion-pop { animation: ilp-pop 240ms var(--ease-snap) both; }
+@keyframes ilp-celebrate { 0% { transform: scale(0.8) rotate(-8deg); opacity: 0; } 40% { transform: scale(1.25) rotate(6deg); opacity: 1; } 100% { transform: none; opacity: 1; } }
+.motion-celebrate { animation: ilp-celebrate 620ms var(--ease-snap) both; }
+@keyframes ilp-ring { from { box-shadow: 0 0 0 0 color-mix(in oklab, var(--accent) 70%, transparent); } to { box-shadow: 0 0 0 18px transparent; } }
+.motion-ring { animation: ilp-ring 900ms ease-out 2 both; }
+
+[data-motion='reduce'] *,
+[data-motion='reduce'] *::before,
+[data-motion='reduce'] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-motion='system'] *,
+  [data-motion='system'] *::before,
+  [data-motion='system'] *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

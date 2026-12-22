@@ -1,0 +1,5 @@
+# Tiszta indulás és átállás
+1. Read-only audit existing Supabase URL/project and old tables/auth; verify owner and access. No legacy data import requested. Keep old data untouched. Before changes provide manual export instructions; no automated backup subscription.
+2. Add pro_ schema/tables via reviewed migration; preserve auth user, configure OTP code template and disable signup only after verifying impact on existing owner. Do not drop/truncate or reset database. Test on local disposable fixture; no production test writes. Verify RLS with isolated fixture accounts, and read-only production checks.
+3. Build empty Pro app; verify auth, CRUD, offline, clean-start, backup and responsive desktop. First viable release replaces old hosted app; subsequent features phased and main auto-deployed. No service-role key. Ensure manifest/scope and cache version do not accidentally import old cache; users may need PWA reload/reinstallation if origin changes.
+4. Rollback: previous Git/Vercel deployment and compatible additive DB schema, old tables still present. Never restore over production without explicit approval and backup. Restore only Pro JSON version (not v6).

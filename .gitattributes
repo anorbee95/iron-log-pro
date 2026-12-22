@@ -1,0 +1,7 @@
+# Keep LF everywhere (generated SQL/TS files are compared byte-for-byte).
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.webp binary
+*.ico binary
+*.zip binary

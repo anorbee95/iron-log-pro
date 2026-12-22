@@ -1,0 +1,234 @@
+#!/usr/bin/env node
+// Generates the synced-table migration, the sync RPC migration and TypeScript row types from
+// src/data/schema/model.ts (single source of truth). Run: npm run schema:generate
+// Use --check to fail when generated files are out of date (part of npm run verify).
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import ts from 'typescript';
+
+// Load model.ts via the TypeScript compiler instead of Node's built-in type stripping, which is
+// only enabled by default from Node 22.18 (older 22.x throws ERR_UNKNOWN_FILE_EXTENSION).
+const modelJs = ts.transpileModule(readFileSync('src/data/schema/model.ts', 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const { COMMON_COLUMNS, TABLES } = await import('data:text/javascript;base64,' + Buffer.from(modelJs).toString('base64'));
+
+const TABLES_SQL = 'supabase/migrations/20261221120200_pro_core_tables.sql';
+const RPC_SQL = 'supabase/migrations/20261221120300_pro_sync_rpc.sql';
+const TYPES_TS = 'src/data/schema/types.gen.ts';
+const SESSION_GUARDED = ['sessions', 'session_exercises', 'session_sets', 'session_reviews'];
+
+const SQL_TYPE = { uuid: 'uuid', text: 'text', int: 'integer', bigint: 'bigint', num: 'numeric', bool: 'boolean', date: 'date', ts: 'timestamptz', jsonb: 'jsonb', 'text[]': 'text[]' };
+const lit = (s) => `'${s.replace(/'/g, "''")}'`;
+const ident = (s) => {
+  if (!/^[a-z_][a-z0-9_]*$/.test(s)) throw new Error(`invalid identifier ${s}`);
+  return s;
+};
+
+// Parents must be declared before children so outbox order and FK checks line up.
+const seen = new Set();
+for (const t of TABLES) {
+  for (const c of t.columns) if (c.ref && !seen.has(c.ref)) throw new Error(`${t.name}.${c.name} references ${c.ref} declared later or unknown`);
+  seen.add(t.name);
+}
+
+function policyBlock(table) {
+  const cond = `owner_id = (select auth.uid()) and (select pro.is_owner())`;
+  const one = (op, clause) => `  if not exists (select 1 from pg_policies where schemaname = 'pro' and tablename = '${table}' and policyname = '${table}_owner_${op}') then
+    create policy ${table}_owner_${op} on pro.${table} for ${op} to authenticated ${clause};
+  end if;`;
+  return `do $$
+begin
+${one('select', `using (${cond})`)}
+${one('insert', `with check (${cond})`)}
+${one('update', `using (${cond}) with check (${cond})`)}
+end $$;`;
+}
+
+function tableSql(t) {
+  const name = ident(t.name);
+  const lines = [];
+  for (const c of [...COMMON_COLUMNS, ...t.columns]) {
+    let l = `  ${ident(c.name)} ${SQL_TYPE[c.type]}`;
+    if (!c.nullable) l += ' not null';
+    if (c.default) l += ` default ${c.default}`;
+    if (c.name === 'id') l += ' primary key';
+    if (c.name === 'owner_id') l += ' references auth.users (id)';
+    lines.push(l);
+  }
+  lines.push(`  constraint ${name}_id_owner_key unique (id, owner_id)`);
+  for (const c of [...COMMON_COLUMNS, ...t.columns]) {
+    if (c.enum) lines.push(`  constraint ${name}_${c.name}_enum check (${c.name} in (${c.enum.map(lit).join(', ')}))`);
+    if (c.check) lines.push(`  constraint ${name}_${c.name}_check check (${c.check})`);
+    if (c.ref) lines.push(`  constraint ${name}_${c.name}_fkey foreign key (${c.name}, owner_id) references pro.${ident(c.ref)} (id, owner_id)`);
+  }
+  (t.checks ?? []).forEach((chk, i) => lines.push(`  constraint ${name}_check_${i + 1} check (${chk})`));
+  const out = [`-- ${t.description}`, `create table if not exists pro.${name} (\n${lines.join(',\n')}\n);`];
+  for (const cols of t.uniqueLive ?? []) out.push(`create unique index if not exists ${name}_live_${cols.join('_')}_key on pro.${name} (${cols.join(', ')}) where deleted_at is null;`);
+  (t.uniqueWhere ?? []).forEach(([cols, where], i) => out.push(`create unique index if not exists ${name}_unique_${i + 1} on pro.${name} (${cols.join(', ')}) where ${where};`));
+  for (const cols of t.indexes ?? []) out.push(`create index if not exists ${name}_${cols.join('_')}_idx on pro.${name} (${cols.join(', ')});`);
+  for (const c of t.columns) if (c.ref && !(t.indexes ?? []).some((ix) => ix[0] === c.name)) out.push(`create index if not exists ${name}_${c.name}_idx on pro.${name} (${c.name});`);
+  out.push(`alter table pro.${name} enable row level security;`);
+  out.push(policyBlock(name));
+  out.push(`grant select, insert, update on pro.${name} to authenticated;`);
+  out.push(`create or replace trigger ${name}_server_metadata before insert or update on pro.${name} for each row execute function pro.tg_server_metadata();`);
+  if (SESSION_GUARDED.includes(name)) out.push(`create or replace trigger ${name}_day_guard before insert or update on pro.${name} for each row execute function pro.tg_session_day_guard();`);
+  out.push(`create or replace trigger ${name}_change_log after insert or update on pro.${name} for each row execute function pro.tg_change_log();`);
+  return out.join('\n');
+}
+
+const HEADER = (purpose) => `-- GENERATED by scripts/generate-schema.mjs from src/data/schema/model.ts — do not edit by hand.
+-- Purpose: ${purpose}
+-- Tickets: ILP-02-01, ILP-02-05. Additive and idempotent: safe to run more than once.
+-- Rollback: no destructive statements; previous app versions keep working.
+`;
+
+const tablesSql = `${HEADER('owner-scoped synced tables with constraints, RLS, grants and sync triggers')}
+${TABLES.map(tableSql).join('\n\n')}
+`;
+
+const tableList = TABLES.map((t) => lit(t.name)).join(', ');
+const rpcSql = `${HEADER('idempotent push (record-level LWW) and cursor-based pull for the synced tables')}
+create or replace function pro.sync_push(p_mutations jsonb) returns jsonb
+language plpgsql security invoker set search_path = ''
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_tables constant text[] := array[${tableList}];
+  m jsonb;
+  v_table text;
+  v_rec jsonb;
+  v_id uuid;
+  v_mid uuid;
+  v_existing jsonb;
+  v_status text;
+  v_cols text;
+  v_revision bigint;
+  v_results jsonb := '[]'::jsonb;
+begin
+  if v_uid is null or not pro.is_owner() then
+    raise exception 'not_owner' using errcode = '42501';
+  end if;
+  if jsonb_typeof(p_mutations) is distinct from 'array' or jsonb_array_length(p_mutations) > 200 then
+    raise exception 'invalid_batch' using errcode = '22023';
+  end if;
+  for m in select value from jsonb_array_elements(p_mutations) loop
+    v_status := null;
+    v_revision := null;
+    v_existing := null;
+    v_table := m->>'table';
+    v_rec := m->'record';
+    begin
+      v_mid := (m->>'mutation_id')::uuid;
+      v_id := (v_rec->>'id')::uuid;
+      if v_mid is null or v_id is null or jsonb_typeof(v_rec) is distinct from 'object' then
+        v_status := 'rejected_invalid';
+      elsif not (v_table = any (v_tables)) then
+        v_status := 'rejected_table';
+      elsif exists (select 1 from pro.sync_mutations s where s.mutation_id = v_mid) then
+        v_status := 'duplicate';
+      elsif (v_rec->>'owner_id')::uuid is distinct from v_uid then
+        v_status := 'rejected_owner';
+      elsif (v_rec->>'mutation_id')::uuid is distinct from v_mid then
+        v_status := 'rejected_invalid';
+      elsif (v_rec->>'updated_at')::timestamptz > now() + interval '10 minutes' then
+        v_status := 'rejected_clock';
+      else
+        execute format('select to_jsonb(t) from pro.%I t where t.id = $1 for update', v_table) into v_existing using v_id;
+        if v_existing is not null and (v_existing->>'owner_id')::uuid is distinct from v_uid then
+          v_status := 'rejected_owner';
+        elsif v_existing is not null and not pro.lww_newer(v_rec, v_existing) then
+          v_status := 'stale';
+        else
+          select string_agg(format('%I = excluded.%I', a.attname, a.attname), ', ') into v_cols
+            from pg_catalog.pg_attribute a
+           where a.attrelid = format('pro.%I', v_table)::regclass and a.attnum > 0 and not a.attisdropped
+             and a.attname not in ('id', 'owner_id', 'created_at', 'revision', 'server_updated_at');
+          execute format(
+            'insert into pro.%I as t select * from jsonb_populate_record(null::pro.%I, $1) on conflict (id) do update set %s returning t.revision',
+            v_table, v_table, v_cols) into v_revision using v_rec;
+          v_status := 'applied';
+        end if;
+        if v_status in ('applied', 'stale') then
+          insert into pro.sync_mutations (mutation_id, owner_id, table_name, record_id, status) values (v_mid, v_uid, v_table, v_id, v_status);
+        end if;
+      end if;
+    exception when others then
+      v_status := case sqlstate
+        when '23505' then 'conflict_unique'
+        when '23503' then 'rejected_reference'
+        when '23514' then 'rejected_invalid'
+        when '23502' then 'rejected_invalid'
+        when '22P02' then 'rejected_invalid'
+        when 'P0001' then 'rejected_rule'
+        when '42501' then 'rejected_owner'
+        else 'error' end;
+    end;
+    v_results := v_results || jsonb_build_array(jsonb_build_object('mutation_id', v_mid, 'status', v_status, 'revision', v_revision));
+  end loop;
+  return v_results;
+end $$;
+revoke execute on function pro.sync_push(jsonb) from public;
+grant execute on function pro.sync_push(jsonb) to authenticated;
+
+-- Pull is cursor based on the server change sequence (never client time). Rows from transactions
+-- that started less than 3 s ago are held back so a slower concurrent commit with a lower sequence
+-- number is not skipped (visibility policy documented in docs/architecture/SYNC.md).
+create or replace function pro.sync_pull(p_cursor bigint, p_limit integer default 500)
+returns table (seq bigint, table_name text, record jsonb)
+language sql stable security invoker set search_path = ''
+as $$
+  select c.seq, c.table_name, c.record
+    from pro.change_log c
+   where c.owner_id = (select auth.uid())
+     and (select pro.is_owner())
+     and c.seq > coalesce(p_cursor, 0)
+     and c.changed_at < clock_timestamp() - interval '3 seconds'
+   order by c.seq
+   limit least(greatest(coalesce(p_limit, 500), 1), 1000)
+$$;
+revoke execute on function pro.sync_pull(bigint, integer) from public;
+grant execute on function pro.sync_pull(bigint, integer) to authenticated;
+`;
+
+const TS_TYPE = { uuid: 'string', text: 'string', int: 'number', bigint: 'number', num: 'number', bool: 'boolean', date: 'string', ts: 'string', jsonb: 'JsonValue', 'text[]': 'string[]' };
+const pascal = (s) => s.split('_').map((p) => p[0].toUpperCase() + p.slice(1)).join('');
+const tsCol = (c) => `  ${c.name}: ${c.enum ? c.enum.map((v) => `'${v}'`).join(' | ') : TS_TYPE[c.type]}${c.nullable ? ' | null' : ''};`;
+const typesTs = `// GENERATED by scripts/generate-schema.mjs from src/data/schema/model.ts — do not edit by hand.
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
+export interface SyncMeta {
+${COMMON_COLUMNS.map(tsCol).join('\n')}
+}
+
+${TABLES.map((t) => `/** ${t.description} */
+export interface ${pascal(t.name)}Row extends SyncMeta {
+${t.columns.map(tsCol).join('\n')}
+}`).join('\n\n')}
+
+export interface TableRows {
+${TABLES.map((t) => `  ${t.name}: ${pascal(t.name)}Row;`).join('\n')}
+}
+
+export type TableName = keyof TableRows;
+
+/** Synced tables in dependency order (parents first). */
+export const SYNC_TABLES = [${TABLES.map((t) => `'${t.name}'`).join(', ')}] as const satisfies readonly TableName[];
+
+/** Owner-scoped foreign keys: table → { column: parent table }. */
+export const TABLE_REFS: { readonly [T in TableName]: Readonly<Record<string, TableName>> } = {
+${TABLES.map((t) => `  ${t.name}: { ${t.columns.filter((c) => c.ref).map((c) => `${c.name}: '${c.ref}'`).join(', ')} },`).join('\n')}
+};
+`;
+
+const outputs = [[TABLES_SQL, tablesSql], [RPC_SQL, rpcSql], [TYPES_TS, typesTs]];
+if (process.argv.includes('--check')) {
+  const stale = outputs.filter(([f, c]) => !existsSync(f) || readFileSync(f, 'utf8').replace(/\r\n/g, '\n') !== c).map(([f]) => f);
+  if (stale.length) {
+    console.error(`schema: generated files out of date: ${stale.join(', ')} — run npm run schema:generate`);
+    process.exit(1);
+  }
+  console.log(`schema: ${TABLES.length} tables, generated files up to date.`);
+} else {
+  for (const [f, c] of outputs) writeFileSync(f, c);
+  console.log(`schema: generated ${TABLES.length} tables → ${outputs.map(([f]) => f).join(', ')}`);
+}
