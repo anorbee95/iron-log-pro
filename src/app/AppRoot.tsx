@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { AuthProvider, useAuth } from '@/app/auth/AuthProvider';
 import type { AuthGateway } from '@/app/auth/gateway';
 import { LoginPage } from '@/app/auth/LoginPage';
@@ -14,15 +14,26 @@ function Splash() {
   return <div className="min-h-dvh" aria-busy="true" aria-label="Betöltés" />;
 }
 
+function SignedOutPage({ onLogin }: { onLogin: () => void }) {
+  return (
+    <div className="mx-auto flex min-h-dvh w-full max-w-sm flex-col justify-center gap-6 px-5 pt-safe pb-safe">
+      <h1 className="type-display text-[2.75rem]">Kijelentkezve</h1>
+      <p className="text-muted">Nincs aktív munkamenet.</p>
+      <Button type="button" size="lg" onClick={onLogin}>Bejelentkezés</Button>
+    </div>
+  );
+}
+
 /** Decides what the user may see: sign-in, a blocking notice, or the app with its owner data partition. */
 function AuthGate({ children, remoteFactory }: { children: ReactNode; remoteFactory: () => RemoteAdapter | null }) {
   const { state } = useAuth();
+  const [showLogin, setShowLogin] = useState(false);
   const remote = useMemo(() => (state.kind === 'owner' && state.sessionValid ? remoteFactory() : null), [state, remoteFactory]);
   switch (state.kind) {
     case 'loading':
       return <Splash />;
     case 'signed-out':
-      return <LoginPage />;
+      return showLogin ? <LoginPage /> : <SignedOutPage onLogin={() => setShowLogin(true)} />;
     case 'not-owner':
       return <LoginPage notice="Ez a fiók nem jogosult az Iron Log Pro használatára." />;
     case 'needs-network':

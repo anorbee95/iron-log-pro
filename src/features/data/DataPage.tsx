@@ -83,8 +83,8 @@ export function DataPage() {
 
   const doLogout = async () => {
     setBusy(true);
-    await deleteOwnerDb(ownerKey).catch(() => undefined);
     await signOut();
+    await deleteOwnerDb(ownerKey).catch(() => undefined);
   };
 
   return (

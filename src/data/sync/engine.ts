@@ -38,6 +38,7 @@ export class SyncEngine {
   private status: SyncStatus = { state: 'idle', pending: 0, rejected: 0, lastSuccessAt: null, lastError: null, nextRetryAt: null };
   private listeners = new Set<(s: SyncStatus) => void>();
   private running: Promise<void> | null = null;
+  private disposed = false;
   private failures = 0;
   private cancelRetry: (() => void) | null = null;
   private readonly opts: Required<SyncEngineOptions>;
@@ -62,13 +63,26 @@ export class SyncEngine {
     return () => this.listeners.delete(l);
   }
 
+  dispose(): void {
+    this.disposed = true;
+    this.cancelRetry?.();
+    this.cancelRetry = null;
+  }
+
   async refreshCounts(): Promise<void> {
-    const [pending, rejected, last] = await Promise.all([this.store.pendingCount(), this.store.rejectedCount(), this.store.getMeta<string>(META_LAST_SUCCESS)]);
-    this.set({ pending, rejected, lastSuccessAt: last ?? this.status.lastSuccessAt });
+    if (this.disposed) return;
+    try {
+      const [pending, rejected, last] = await Promise.all([this.store.pendingCount(), this.store.rejectedCount(), this.store.getMeta<string>(META_LAST_SUCCESS)]);
+      if (this.disposed) return;
+      this.set({ pending, rejected, lastSuccessAt: last ?? this.status.lastSuccessAt });
+    } catch {
+      // The owner database can be closed or deleted during logout.
+    }
   }
 
   /** Runs one sync cycle (or joins the running one). */
   syncNow(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     if (!this.remote) return this.refreshCounts();
     if (this.running) return this.running;
     this.cancelRetry?.();
@@ -80,6 +94,7 @@ export class SyncEngine {
   }
 
   private async cycle(remote: RemoteAdapter): Promise<void> {
+    if (this.disposed) return;
     this.set({ state: 'syncing', nextRetryAt: null });
     try {
       await this.pushAll(remote);
@@ -91,14 +106,14 @@ export class SyncEngine {
     } catch (e) {
       if (e instanceof AuthRequiredError) {
         this.set({ state: 'auth-required', lastError: e.message });
-      } else {
+      } else if (!this.disposed) {
         this.failures++;
         const delay = backoffMs(this.failures, this.opts.random);
         this.set({ state: e instanceof OfflineError || e instanceof TypeError ? 'offline' : 'error', lastError: e instanceof Error ? e.message : String(e), nextRetryAt: new Date(this.opts.now() + delay).toISOString() });
         this.cancelRetry = this.opts.schedule(() => void this.syncNow(), delay);
       }
     } finally {
-      await this.refreshCounts();
+      if (!this.disposed) await this.refreshCounts();
     }
   }
 

@@ -61,6 +61,7 @@ export function DataProvider({ ownerKey, remote, syncBlocked = null, children, f
         setValue({ ownerKey, store, engine, syncBlocked, photos });
         cleanup = () => {
           clearTimeout(timer);
+          engine.dispose();
           unsub();
           window.removeEventListener('online', kick);
           document.removeEventListener('visibilitychange', onVisible);
