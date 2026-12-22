@@ -75,7 +75,7 @@ export const LOCAL_MIGRATIONS: readonly LocalMigration[] = [
 export const dbNameFor = (ownerKey: string) => `ilp-pro:${ownerKey}`;
 
 export async function openOwnerDb(ownerKey: string, migrations: readonly LocalMigration[] = LOCAL_MIGRATIONS): Promise<ProDatabase> {
-  let connection: ProDatabase | undefined;
+  const handle: { connection: ProDatabase | null } = { connection: null };
   const opening = openDB<ProDb>(dbNameFor(ownerKey), migrations.length, {
     upgrade(db, oldVersion, _newVersion, tx) {
       for (let v = oldVersion; v < migrations.length; v++) migrations[v]?.(db, tx);
@@ -83,11 +83,11 @@ export async function openOwnerDb(ownerKey: string, migrations: readonly LocalMi
     blocking() {
       // A newer app version in another tab wants to upgrade: release the connection.
       // The page reload is handled by the update prompt.
-      connection?.close();
+      handle.connection?.close();
     },
   });
-  connection = await opening;
-  return connection;
+  handle.connection = await opening;
+  return handle.connection;
 }
 
 export async function deleteOwnerDb(ownerKey: string): Promise<void> {
